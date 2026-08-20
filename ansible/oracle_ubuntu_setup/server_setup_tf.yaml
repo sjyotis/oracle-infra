@@ -1,0 +1,180 @@
+---
+- name: Provision OCI Ubuntu Minimal VMs (SSH Ports, UFW, Base Tools, Terraform, Neovim)
+  hosts: oci_vms
+  become: true
+
+  tasks:
+    # -------------------------------------------------------------------------
+    # 1. Kill & Disable Unattended Upgrades (Ubuntu Minimal Optimization)
+    # -------------------------------------------------------------------------
+    - name: Stop and disable unattended-upgrades service and apt timers
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop:
+        - unattended-upgrades.service
+        - apt-daily.timer
+        - apt-daily-upgrade.timer
+      failed_when: false
+
+    - name: Ensure unattended-upgrades auto-run is completely disabled in apt config
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        content: |
+          APT::Periodic::Update-Package-Lists "0";
+          APT::Periodic::Unattended-Upgrade "0";
+        owner: root
+        group: root
+        mode: "0644"
+
+    # -------------------------------------------------------------------------
+    # 2. SSH Configuration (Port 22 & 2222)
+    # -------------------------------------------------------------------------
+    - name: Stop and disable ssh.socket (Ubuntu Minimal Systemd Socket fix)
+      ansible.builtin.systemd_service:
+        name: ssh.socket
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Configure SSH ports (22 and 2222)
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/ports.conf
+        content: |
+          Port 22
+          Port 2222
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart ssh service
+
+    - name: Ensure ssh.service is enabled and running
+      ansible.builtin.systemd_service:
+        name: ssh.service
+        state: started
+        enabled: true
+
+    # -------------------------------------------------------------------------
+    # 3. Base Packages & UFW Firewall Setup (Pure UFW - No Netfilter/Iptables)
+    # -------------------------------------------------------------------------
+    - name: Install required base packages and UFW
+      ansible.builtin.apt:
+        name:
+          - tmux
+          - curl
+          - wget
+          - unzip
+          - tar
+          - gnupg
+          - iputils-ping
+          - ufw
+        state: present
+        update_cache: true
+        lock_timeout: 300
+
+    - name: Flush and clear stock OCI iptables-persistent rules if present
+      ansible.builtin.shell: |
+        iptables -F
+        iptables -X
+        iptables -t nat -F
+        iptables -t mangle -F
+        iptables -P INPUT ACCEPT
+        iptables -P FORWARD ACCEPT
+        iptables -P OUTPUT ACCEPT
+      changed_when: false
+      failed_when: false
+
+    - name: Set UFW default policies
+      community.general.ufw:
+        direction: "{{ item.direction }}"
+        policy: "{{ item.policy }}"
+      loop:
+        - { direction: "incoming", policy: "deny" }
+        - { direction: "outgoing", policy: "allow" }
+
+    - name: Allow SSH ports (22 and 2222) in UFW
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - "22"
+        - "2222"
+
+    - name: Enable UFW Firewall
+      community.general.ufw:
+        state: enabled
+
+    # -------------------------------------------------------------------------
+    # 4. HashiCorp Repository & Terraform Installation
+    # -------------------------------------------------------------------------
+    - name: Download HashiCorp GPG key
+      ansible.builtin.get_url:
+        url: https://apt.releases.hashicorp.com/gpg
+        dest: /tmp/hashicorp.gpg
+        mode: "0644"
+
+    - name: Dearmor HashiCorp GPG key
+      ansible.builtin.command:
+        cmd: gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg /tmp/hashicorp.gpg
+        creates: /usr/share/keyrings/hashicorp-archive-keyring.gpg
+
+    - name: Get system architecture
+      ansible.builtin.command: dpkg --print-architecture
+      register: dpkg_arch
+      changed_when: false
+
+    - name: Add HashiCorp APT repository
+      ansible.builtin.apt_repository:
+        repo: "deb [arch={{ dpkg_arch.stdout }} signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com {{ ansible_distribution_release }} main"
+        state: present
+        filename: hashicorp
+
+    - name: Install Terraform
+      ansible.builtin.apt:
+        name: terraform
+        state: present
+        update_cache: true
+        lock_timeout: 300
+
+    # -------------------------------------------------------------------------
+    # 5. Neovim Binary Installation
+    # -------------------------------------------------------------------------
+    - name: Remove old Neovim binary directory if present
+      ansible.builtin.file:
+        path: /opt/nvim-linux-x86_64
+        state: absent
+
+    - name: Download and unpack Neovim release tarball
+      ansible.builtin.unarchive:
+        src: https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz
+        dest: /opt/
+        remote_src: true
+        owner: root
+        group: root
+
+    - name: Set global PATH for Neovim (/etc/profile.d/neovim.sh)
+      ansible.builtin.copy:
+        dest: /etc/profile.d/neovim.sh
+        content: 'export PATH="$PATH:/opt/nvim-linux-x86_64/bin"'
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Add Neovim PATH to user shell profiles
+      ansible.builtin.lineinfile:
+        path: "{{ item }}"
+        line: 'export PATH="$PATH:/opt/nvim-linux-x86_64/bin"'
+        state: present
+        create: true
+      loop:
+        - /root/.bashrc
+        - "/home/{{ ansible_user }}/.bashrc"
+      failed_when: false
+
+  handlers:
+    - name: Restart ssh service
+      ansible.builtin.systemd_service:
+        name: ssh.service
+        state: restarted
